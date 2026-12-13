@@ -1,9 +1,9 @@
 -- Snipe For Animals :: outdoor suite
--- Version 1.0.0
+-- Version 1.1.0
 -- In-game menu: RightShift
 -- Needs only game:HttpGet + Drawing (optional: ESP needs Drawing)
 
-local VERSION = "1.0.0"
+local VERSION = "1.1.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -441,6 +441,12 @@ end
 ----------------------------------------------------------------------
 -- Menu
 ----------------------------------------------------------------------
+local MENU_KEYS = {
+	[Enum.KeyCode.RightShift] = true,
+	[Enum.KeyCode.RightControl] = true,
+	[Enum.KeyCode.Insert] = true,
+	[Enum.KeyCode.F2] = true,
+}
 local MENU_KEY = Enum.KeyCode.RightShift
 local PANEL_W = 366
 local PANEL_H = 470
@@ -683,7 +689,17 @@ local function setMenuOpen(open)
 			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
 			UserInputService.MouseIconEnabled = true
 		end)
+		-- drop the held scope key so the game stops capturing the cursor
+		if canKey then
+			pcall(function()
+				keyrelease(0x57)
+				keyrelease(0x53)
+			end)
+		end
 		refreshMenu()
+		log("info", "menu open")
+	else
+		log("info", "menu closed")
 	end
 end
 
@@ -895,6 +911,41 @@ local function buildMenu()
 
 	menu.built = true
 	gui.Parent = playerGui
+
+	-- floating button: works any time the cursor is free (never while scoped)
+	local pillGui = Instance.new("ScreenGui")
+	pillGui.Name = "OutdoorPill"
+	pillGui.ResetOnSpawn = false
+	pillGui.IgnoreGuiInset = true
+	pillGui.DisplayOrder = 9998
+	pillGui.Parent = playerGui
+
+	local pill = Instance.new("TextButton")
+	pill.Size = UDim2.fromOffset(78, 26)
+	pill.Position = UDim2.new(1, -92, 0, 14)
+	pill.BackgroundColor3 = THEME.titleBar
+	pill.BorderSizePixel = 0
+	pill.Text = "MENU"
+	pill.Font = Enum.Font.GothamBold
+	pill.TextSize = 11
+	pill.TextColor3 = THEME.accent
+	pill.AutoButtonColor = false
+	pill.ZIndex = 90
+	pill.Parent = pillGui
+	pcall(function()
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 7)
+		c.Parent = pill
+		local s = Instance.new("UIStroke")
+		s.Color = THEME.border
+		s.Thickness = 1
+		s.Parent = pill
+	end)
+	pill.MouseButton1Click:Connect(function()
+		setMenuOpen(not menu.open)
+	end)
+	menu.pill = pill
+
 	selectTab("main")
 	setMenuOpen(false)
 
@@ -1022,6 +1073,9 @@ local function runAutoShoot(camera, center)
 	if not truthy(cfg.autoshoot) then
 		return
 	end
+	if menu.open then
+		return
+	end
 	if target == nil or target.part == nil or target.part.Parent == nil then
 		return
 	end
@@ -1113,6 +1167,18 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 	pcall(runAutoShoot, camera, center)
 	runAntiAfk()
 
+	-- while the menu is open, keep fighting the game for the cursor
+	if menu.open then
+		pcall(function()
+			if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+				UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+			end
+			if not UserInputService.MouseIconEnabled then
+				UserInputService.MouseIconEnabled = true
+			end
+		end)
+	end
+
 	if fovCircle then
 		fovCircle.Radius = tonumber(cfg.fov) or 320
 		fovCircle.Position = center
@@ -1142,14 +1208,24 @@ end)
 
 ----------------------------------------------------------------------
 -- Input
+-- The game binds keys through ContextActionService while scoped, which is
+-- why a normal InputBegan handler never sees RightShift. Two paths fire:
+-- a high-priority CAS binding, and a raw InputBegan that ignores `processed`.
 ----------------------------------------------------------------------
-inputConn = UserInputService.InputBegan:Connect(function(input, processed)
-	if processed then
+local function toggleMenu()
+	buildMenu()
+	if not menu.built then
 		return
 	end
-	if input.KeyCode == MENU_KEY then
-		buildMenu()
-		setMenuOpen(not menu.open)
+	setMenuOpen(not menu.open)
+end
+
+inputConn = UserInputService.InputBegan:Connect(function(input, processed)
+	if MENU_KEYS[input.KeyCode] then
+		toggleMenu()
+		return
+	end
+	if processed then
 		return
 	end
 	if not menu.open then
@@ -1194,6 +1270,41 @@ inputConn = UserInputService.InputBegan:Connect(function(input, processed)
 	end
 end)
 
+-- ContextActionService wins the key even when the game has its own binding.
+-- That is the scope-mode problem: the game sinks the key before we see it.
+pcall(function()
+	local CAS = game:GetService("ContextActionService")
+	CAS:BindActionAtPriority("OutdoorMenuKey", function(_, state)
+		if state == Enum.UserInputState.Begin then
+			toggleMenu()
+		end
+		return Enum.ContextActionResult.Pass
+	end, false, Enum.ContextActionPriority.High.Value + 100,
+		Enum.KeyCode.RightShift,
+		Enum.KeyCode.RightControl,
+		Enum.KeyCode.Insert,
+		Enum.KeyCode.F2
+	)
+	log("ok", "menu keys bound: RightShift / RightCtrl / Insert / F2")
+end)
+
+-- last priority: run after the game's own camera/cursor step so our unlock wins
+pcall(function()
+	RunService:BindToRenderStep("OutdoorCursor", Enum.RenderPriority.Last.Value + 1, function()
+		if not menu.open then
+			return
+		end
+		pcall(function()
+			if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+				UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+			end
+			if not UserInputService.MouseIconEnabled then
+				UserInputService.MouseIconEnabled = true
+			end
+		end)
+	end)
+end)
+
 ----------------------------------------------------------------------
 -- Teardown
 ----------------------------------------------------------------------
@@ -1212,6 +1323,12 @@ terminate = function()
 			inputConn:Disconnect()
 		end)
 	end
+	pcall(function()
+		RunService:UnbindFromRenderStep("OutdoorCursor")
+	end)
+	pcall(function()
+		game:GetService("ContextActionService"):UnbindAction("OutdoorMenuKey")
+	end)
 	for key in pairs(visuals) do
 		clearVisual(key)
 	end
